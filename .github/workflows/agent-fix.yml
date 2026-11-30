@@ -370,7 +370,10 @@ jobs:
   publish:
     name: Checkmate agent fix (pull request)
     needs: decide
-    if: needs.decide.outputs.round != ''
+    # always(): a clean pass 1 skips rounds 2 and 3, and a job whose needs chain
+    # holds a skipped job is itself skipped under the implied success(), so a
+    # clean first pass never published. decide must still have succeeded.
+    if: always() && needs.decide.result == 'success' && needs.decide.outputs.round != ''
     runs-on: ${{ vars.LINDAMAR_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
