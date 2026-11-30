@@ -1835,6 +1835,32 @@ jobs:
             --lease "$LEASE" --outcome "$outcome" || true
           rm -f "$RUNNER_TEMP/codex-home/auth.json"
 
+      # Checkmate is told which engine reviewed and why it was not Codex
+      # (INFOSEC-1610), so a review that ran on Claude has a recorded reason
+      # and the console can count them. After the login went back, so the
+      # release Checkmate saw comes first. For every run that asked for the
+      # login and settled an engine: lent, or fallen back without it, including
+      # when Checkmate did not answer the lease, in which case this may not
+      # reach it either. Best effort: it never fails the job, a Checkmate from
+      # before the report answers 400 and is ignored, and a reviewer ref whose
+      # codex-login.sh has no report sends nothing.
+      - name: Tell Checkmate which engine reviewed
+        if: always() && (steps.engine.outputs.lease_id != '' || steps.engine.outputs.fallback != '')
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .lindamar-reviewer
+        env:
+          CHECKMATE_URL: ${{ inputs.checkmate-url }}
+          ENGINE: ${{ steps.effective.outputs.engine || steps.engine.outputs.engine }}
+          FALLBACK: ${{ steps.effective.outputs.fallback || steps.engine.outputs.fallback }}
+          WAITED_SECONDS: ${{ steps.engine.outputs.waited_seconds }}
+        run: |
+          set -uo pipefail
+          grep -q '^  report)' scripts/codex-login.sh || exit 0
+          waited=(); case "${WAITED_SECONDS:-}" in ''|*[!0-9]*) ;; *) waited=(--waited-seconds "$WAITED_SECONDS") ;; esac
+          bash scripts/codex-login.sh report --url "$CHECKMATE_URL" --job agent --engine "$ENGINE" \
+            --reason "${FALLBACK:-none}" ${waited[@]+"${waited[@]}"} || true
+
       # engine: codex. Codex reports tokens and no dollars, so the figure is
       # computed from the token counts and the pinned price table in the
       # reviewer's config/codex.json, and the summary says so. The tokens come
