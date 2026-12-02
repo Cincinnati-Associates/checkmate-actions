@@ -937,6 +937,85 @@ jobs:
             exit "$rc"
           fi
 
+      # engine: codex. Codex confines every command its agent runs to a
+      # sandbox: on Linux, bubblewrap or its bundled helper, which needs
+      # unprivileged user namespaces. Ubuntu 24.04 restricts those through
+      # AppArmor, and OpenAI's documented fix is the bwrap-userns-restrict
+      # profile (learn.chatgpt.com/docs/sandboxing). Then the sandbox is
+      # PROVED before any credential is near it: a command run in it must be
+      # able to read and must fail to write and to reach the network, or the
+      # review does not run. An unconfined agent over diff text anyone can
+      # write is the thing this whole job is built not to have.
+      - name: Install the Codex CLI, and prove its sandbox
+        id: codex_cli
+        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && inputs.engine == 'codex'
+        run: |
+          set -euo pipefail
+          npm install -g "@openai/codex@${LINDAMAR_CODEX_CLI_VERSION}"
+          codex --version
+          if [ "$(uname -s)" = Linux ] && command -v sudo >/dev/null 2>&1; then
+            { sudo apt-get install -y -qq bubblewrap apparmor-profiles >/dev/null 2>&1 \
+                || { sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq bubblewrap apparmor-profiles >/dev/null 2>&1; }; } \
+              || echo "  could not install bubblewrap; Codex uses its bundled helper"
+            p=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            if [ -f "$p" ] && command -v apparmor_parser >/dev/null 2>&1; then
+              sudo install -m 0644 "$p" /etc/apparmor.d/bwrap-userns-restrict \
+                && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict \
+                || echo "  could not load the bwrap AppArmor profile"
+            fi
+          fi
+          probe="$RUNNER_TEMP/codex-probe"; rm -rf "$probe"; mkdir -p "$probe/home"
+          echo readable > "$probe/f"
+          cat > "$probe/probe.sh" <<'EOF'
+          cat f >/dev/null 2>&1 && echo PROBE_READ
+          (echo x > f2) 2>/dev/null && echo PROBE_WROTE
+          curl -sS -m 8 -o /dev/null https://api.github.com 2>/dev/null && echo PROBE_NET
+          exit 0
+          EOF
+          out="$(cd "$probe" && env -i PATH="$PATH" HOME="$probe/home" CODEX_HOME="$probe/home" \
+                   codex sandbox -c 'sandbox_mode="read-only"' -- sh probe.sh 2>&1)" || true
+          printf '%s\n' "$out" | sed 's/^/  sandbox probe: /'
+          rm -rf "$probe"
+          case "$out" in
+            *PROBE_WROTE*|*PROBE_NET*)
+              echo "::error title=The Codex sandbox does not hold on this runner::A command in Codex's read-only sandbox could write a file or reach the network, so the review will not run here. Use a runner that allows unprivileged user namespaces (or the bwrap AppArmor profile), or engine: claude."
+              exit 1 ;;
+            *PROBE_READ*) echo "  the read-only sandbox holds: reads work, writes and the network are refused" ;;
+            *)
+              echo "::error title=The Codex sandbox could not start on this runner::A command could not run in Codex's read-only sandbox (output above), so the review will not run unconfined. Use a runner that allows unprivileged user namespaces (or the bwrap AppArmor profile), or engine: claude."
+              exit 1 ;;
+          esac
+
+      # engine: codex, step 1 of 2. Everything the review skill does before it
+      # launches sub-agents, with this job's read token and no model
+      # credential: stacks, the previous round, the scope, the candidate
+      # inventory, one packet per stack and aspect, and the diff and head
+      # content of every changed file. The model step after it then needs no
+      # GitHub token and no network for its commands (scripts/codex-review.sh).
+      - name: Prepare the Codex review
+        id: codex_prep
+        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && inputs.engine == 'codex'
+        working-directory: .lindamar-reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.pr.outputs.number }}
+          LINDAMAR_SCOPE: ${{ steps.triage.outputs.scope }}
+          LINDAMAR_SCOPE_FROM: ${{ steps.triage.outputs.scope_from }}
+          CODEX_MODEL: ${{ inputs.codex-model }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$RUNNER_TEMP/state"
+          export LINDAMAR_STATE_DIR="$RUNNER_TEMP/state"
+          rc=0
+          bash scripts/codex-review.sh prepare --repo "$REPO" --pr "$PR" --work "$RUNNER_TEMP/codex-work" || rc=$?
+          [ "$rc" -ne 0 ] || bash scripts/codex-review.sh home --work "$RUNNER_TEMP/codex-work" \
+            --home "$RUNNER_TEMP/codex-home" ${CODEX_MODEL:+--model "$CODEX_MODEL"} || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=The Codex review could not be prepared::Its reason is above. No model ran and nothing was spent."
+            exit "$rc"
+          fi
+
       # WHICH ENGINE REVIEWS. Decided once, here, and every engine-specific
       # step after this reads steps.engine.outputs.engine (and, from the
       # review on, steps.effective.outputs.engine), never inputs.engine. For
@@ -965,9 +1044,13 @@ jobs:
       # one asks as before. The job summary says the place in line at the
       # start, how long the job waited, and whether Codex reviewed.
       #
+      # The Codex CLI is installed and the review prepared before this step,
+      # because neither needs the login: the job holds it only for the Codex
+      # run itself, and the line moves at the speed of reviews, not of npm.
+      #
       # A granted lease with a fallback available also sets standby=claude:
-      # the Claude CLI is installed as well, so that OpenAI refusing the
-      # login during the review can still end in a Claude review.
+      # if OpenAI refuses the login during the review, the Claude CLI is
+      # installed then and the review ends on Claude.
       - name: Decide which engine reviews
         id: engine
         if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == ''
@@ -1096,59 +1179,10 @@ jobs:
 
       - name: Install the Claude CLI
         id: cli
-        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && (steps.engine.outputs.engine == 'claude' || steps.engine.outputs.standby == 'claude')
+        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && steps.engine.outputs.engine == 'claude'
         run: |
           npm install -g "@anthropic-ai/claude-code@${LINDAMAR_CLAUDE_CLI_VERSION}"
           claude --version
-
-      # engine: codex. Codex confines every command its agent runs to a
-      # sandbox: on Linux, bubblewrap or its bundled helper, which needs
-      # unprivileged user namespaces. Ubuntu 24.04 restricts those through
-      # AppArmor, and OpenAI's documented fix is the bwrap-userns-restrict
-      # profile (learn.chatgpt.com/docs/sandboxing). Then the sandbox is
-      # PROVED before any credential is near it: a command run in it must be
-      # able to read and must fail to write and to reach the network, or the
-      # review does not run. An unconfined agent over diff text anyone can
-      # write is the thing this whole job is built not to have.
-      - name: Install the Codex CLI, and prove its sandbox
-        id: codex_cli
-        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && steps.engine.outputs.engine == 'codex'
-        run: |
-          set -euo pipefail
-          npm install -g "@openai/codex@${LINDAMAR_CODEX_CLI_VERSION}"
-          codex --version
-          if [ "$(uname -s)" = Linux ] && command -v sudo >/dev/null 2>&1; then
-            { sudo apt-get install -y -qq bubblewrap apparmor-profiles >/dev/null 2>&1 \
-                || { sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq bubblewrap apparmor-profiles >/dev/null 2>&1; }; } \
-              || echo "  could not install bubblewrap; Codex uses its bundled helper"
-            p=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-            if [ -f "$p" ] && command -v apparmor_parser >/dev/null 2>&1; then
-              sudo install -m 0644 "$p" /etc/apparmor.d/bwrap-userns-restrict \
-                && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict \
-                || echo "  could not load the bwrap AppArmor profile"
-            fi
-          fi
-          probe="$RUNNER_TEMP/codex-probe"; rm -rf "$probe"; mkdir -p "$probe/home"
-          echo readable > "$probe/f"
-          cat > "$probe/probe.sh" <<'EOF'
-          cat f >/dev/null 2>&1 && echo PROBE_READ
-          (echo x > f2) 2>/dev/null && echo PROBE_WROTE
-          curl -sS -m 8 -o /dev/null https://api.github.com 2>/dev/null && echo PROBE_NET
-          exit 0
-          EOF
-          out="$(cd "$probe" && env -i PATH="$PATH" HOME="$probe/home" CODEX_HOME="$probe/home" \
-                   codex sandbox -c 'sandbox_mode="read-only"' -- sh probe.sh 2>&1)" || true
-          printf '%s\n' "$out" | sed 's/^/  sandbox probe: /'
-          rm -rf "$probe"
-          case "$out" in
-            *PROBE_WROTE*|*PROBE_NET*)
-              echo "::error title=The Codex sandbox does not hold on this runner::A command in Codex's read-only sandbox could write a file or reach the network, so the review will not run here. Use a runner that allows unprivileged user namespaces (or the bwrap AppArmor profile), or engine: claude."
-              exit 1 ;;
-            *PROBE_READ*) echo "  the read-only sandbox holds: reads work, writes and the network are refused" ;;
-            *)
-              echo "::error title=The Codex sandbox could not start on this runner::A command could not run in Codex's read-only sandbox (output above), so the review will not run unconfined. Use a runner that allows unprivileged user namespaces (or the bwrap AppArmor profile), or engine: claude."
-              exit 1 ;;
-          esac
 
       # Off unless the caller sets usage-reserve-percent. The CLI reports how
       # much of each subscription window is used in the `rate_limit_event` of
@@ -1239,36 +1273,6 @@ jobs:
             then_what="The review is unaffected."
             [ -z "${HOOK:-}" ] || then_what="The result will go through LINDAMAR_SLACK_WEBHOOK; the review is unaffected."
             echo "::warning title=Slack not notified::$why. $then_what"
-          fi
-
-      # engine: codex, step 1 of 2. Everything the review skill does before it
-      # launches sub-agents, with this job's read token and no model
-      # credential: stacks, the previous round, the scope, the candidate
-      # inventory, one packet per stack and aspect, and the diff and head
-      # content of every changed file. The model step after it then needs no
-      # GitHub token and no network for its commands (scripts/codex-review.sh).
-      - name: Prepare the Codex review
-        id: codex_prep
-        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && steps.engine.outputs.engine == 'codex'
-        working-directory: .lindamar-reviewer
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ steps.pr.outputs.number }}
-          LINDAMAR_SCOPE: ${{ steps.triage.outputs.scope }}
-          LINDAMAR_SCOPE_FROM: ${{ steps.triage.outputs.scope_from }}
-          CODEX_MODEL: ${{ inputs.codex-model }}
-        run: |
-          set -uo pipefail
-          mkdir -p "$RUNNER_TEMP/state"
-          export LINDAMAR_STATE_DIR="$RUNNER_TEMP/state"
-          rc=0
-          bash scripts/codex-review.sh prepare --repo "$REPO" --pr "$PR" --work "$RUNNER_TEMP/codex-work" || rc=$?
-          [ "$rc" -ne 0 ] || bash scripts/codex-review.sh home --work "$RUNNER_TEMP/codex-work" \
-            --home "$RUNNER_TEMP/codex-home" ${CODEX_MODEL:+--model "$CODEX_MODEL"} || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            echo "::error title=The Codex review could not be prepared::Its reason is above. No model ran and nothing was spent."
-            exit "$rc"
           fi
 
       # engine: codex, step 2 of 2. Codex in a read-only sandbox (proved above)
@@ -1420,6 +1424,15 @@ jobs:
               esac
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The Claude CLI for a Codex review that OpenAI's refusal turned into a
+      # Claude review, installed only then: a Codex review never waits on it.
+      - name: Install the Claude CLI for the fallback
+        id: cli_fallback
+        if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && steps.engine.outputs.engine == 'codex' && steps.effective.outputs.engine == 'claude'
+        run: |
+          npm install -g "@anthropic-ai/claude-code@${LINDAMAR_CLAUDE_CLI_VERSION}"
+          claude --version
 
       - name: Review
         if: steps.already.outputs.skip != 'true' && steps.triage.outputs.skip == '' && steps.reserve.outputs.blocked == '' && steps.effective.outputs.engine == 'claude'
@@ -1954,6 +1967,7 @@ jobs:
           O_CHECKOUT: ${{ steps.checkout.outcome }}
           O_SKILLS: ${{ steps.skills.outcome }}
           O_CLI: ${{ steps.cli.outcome }}
+          O_CLI_FALLBACK: ${{ steps.cli_fallback.outcome }}
           O_REVIEW: ${{ steps.review.outcome }}
           O_CODEX_CLI: ${{ steps.codex_cli.outcome }}
           O_CODEX_PREP: ${{ steps.codex_prep.outcome }}
@@ -1967,11 +1981,12 @@ jobs:
                    "Mint a reviewer App token=${O_APP:-}" \
                    "Check out the reviewer=${O_CHECKOUT:-}" \
                    "Install the reviewer's skills, and verify the count=${O_SKILLS:-}" \
-                   "Decide which engine reviews=${O_ENGINE:-}" \
-                   "Install the Claude CLI=${O_CLI:-}" \
                    "Install the Codex CLI, and prove its sandbox=${O_CODEX_CLI:-}" \
                    "Prepare the Codex review=${O_CODEX_PREP:-}" \
+                   "Decide which engine reviews=${O_ENGINE:-}" \
+                   "Install the Claude CLI=${O_CLI:-}" \
                    "Review with Codex=${O_REVIEW_CODEX:-}" \
+                   "Install the Claude CLI for the fallback=${O_CLI_FALLBACK:-}" \
                    "Review=${O_REVIEW:-}"; do
             if [ "${p##*=}" = failure ]; then echo "step=${p%=*}" >> "$GITHUB_OUTPUT"; echo "  first failed: ${p%=*}"; break; fi
           done
