@@ -121,7 +121,11 @@ With the ChatGPT login uploaded to the Checkmate console (AI providers → ChatG
 
 - Codex runs in a read-only sandbox, with no network for its commands and no GitHub token in the step. The job proves the sandbox on the runner first and does not review if it does not hold.
 - Codex reports tokens, not dollars. The cost in the run summary is computed from a pinned price table in the reviewer's `config/codex.json`, and says so. On a ChatGPT login it is what the API would have charged.
-- `codex-model` overrides the orchestrator's model; the two sub-agent models are pinned in the reviewer's config.
+- `codex-models` sets this repository's own model and reasoning effort for any of the four categories, as JSON: `orchestrator` runs the review, `deep` and `fast` are the two sub-agent roles, and `reply` answers a person in a review thread. What it leaves out keeps the value in the reviewer's `config/codex.json`; the orchestrator left out runs on the `deep` entry. `codex-model` is the orchestrator's model alone: set it there or in `codex-models`, not in both.
+
+  ```yaml
+  codex-models: '{"orchestrator": {"model": "gpt-6.2-astra", "effort": "high"}, "deep": {"model": "gpt-6.1-sol"}, "fast": {"model": "gpt-6.1-sol"}}'
+  ```
 - The diff goes to OpenAI, which must be an acceptable processor of the repository's code.
 - Review quality on Codex has not been measured to the bar Claude is held to. Read the verdict as advisory until it has been.
 

@@ -99,6 +99,10 @@ on:
         description: "With `engine: codex`: the orchestrator's model. Empty uses config/codex.json in the reviewer, which also pins the two sub-agent models."
         type: string
         default: ""
+      codex-models:
+        description: 'With `engine: codex`: this repository''s own model and reasoning effort for any of the four categories, as JSON. orchestrator runs the review, deep and fast are the two sub-agent roles (deep reviews the stacks that Claude reviews on Opus, fast the rest), and reply answers a person in a review thread. For example {"orchestrator": {"model": "gpt-6.2-astra", "effort": "high"}, "fast": {"model": "gpt-6.1-sol"}}. A category or a field left out keeps the value in config/codex.json in the reviewer; the orchestrator left out runs on the deep entry. Set the orchestrator''s model here or in codex-model, not in both. A model with no price in that file gives a review with no cost total. Empty changes nothing.'
+        type: string
+        default: ""
       codex-fallback:
         description: "With `engine: codex` and `codex-credential: chatgpt`: what reviews when the ChatGPT login cannot be used. claude (the default) reviews on Claude, exactly as `engine: claude` would, with claude-credential and its secret: when the review is still waiting in line for the login after codex-lease-wait, a newer run of the same pull request took its place in line, the login is not set, needs a new upload, cannot be read, when Checkmate does not answer, or when OpenAI refuses the login during the review. The run says so in a notice, the job summary, the review and the cost record. A policy refusal (public repository, workflow or owner not allowed, a token that does not verify) is a configuration error and is never fallen back from, and without a Claude credential nothing falls back. none fails the check instead, as before. An api-key credential is not lent, so it never falls back."
         type: string
@@ -1017,6 +1021,7 @@ jobs:
           LINDAMAR_SCOPE: ${{ steps.triage.outputs.scope }}
           LINDAMAR_SCOPE_FROM: ${{ steps.triage.outputs.scope_from }}
           CODEX_MODEL: ${{ inputs.codex-model }}
+          LINDAMAR_CODEX_MODELS: ${{ inputs.codex-models }}
         run: |
           set -uo pipefail
           mkdir -p "$RUNNER_TEMP/state"
@@ -1713,6 +1718,7 @@ jobs:
           LINDAMAR_OPENROUTER_KEY: ${{ steps.effective.outputs.engine != 'codex' && inputs.claude-credential == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
           LINDAMAR_ENGINE: ${{ steps.effective.outputs.engine }}
           CODEX_API_KEY: ${{ steps.effective.outputs.engine == 'codex' && inputs.codex-credential == 'api-key' && secrets.OPENAI_API_KEY || '' }}
+          LINDAMAR_CODEX_MODELS: ${{ inputs.codex-models }}
         run: |
           set -uo pipefail
           # engine: codex drafts with Codex (scripts/thread-replies.sh): no
@@ -1729,7 +1735,7 @@ jobs:
             echo "count=$(jq 'length' "$RUNNER_TEMP/replies/replies.json" 2>/dev/null || echo 0)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          unset CODEX_API_KEY LINDAMAR_ENGINE
+          unset CODEX_API_KEY LINDAMAR_ENGINE LINDAMAR_CODEX_MODELS
           # claude-credential: openrouter (Preview). Every model slot is pinned
           # to the one model: with only --model set, sub-agents and the CLI's
           # background calls ran on Claude through the OpenRouter key, at
