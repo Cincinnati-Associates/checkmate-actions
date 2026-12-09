@@ -2163,7 +2163,8 @@ jobs:
           fi
           atok="$(jq -r '.approver_token // empty' "$resp" 2>/dev/null || true)"
           rm -f "$resp"
-          [ -n "$atok" ] || { echo "::warning title=No approver token::Checkmate answered 200 without an approver_token."; exit 0; }
+          # 200 with no token: this tenant does not approve as the App.
+          [ -n "$atok" ] || { echo "This tenant does not approve as the App: LINDAMAR_APPROVER_PAT approves, if it is set."; exit 0; }
           echo "::add-mask::$atok"
           echo "token=$atok" >> "$GITHUB_OUTPUT"
           echo "This tenant approves as the App."
@@ -2700,6 +2701,13 @@ jobs:
           # the blast radius of it leaking is "can approve", not "can say
           # anything". The App's approver token when the tenant approves as the
           # App; else the PAT; else nobody.
+          # GitHub refuses an approval from the pull request's author, and the
+          # App opens Checkmate's own upgrade pull requests: for those, the PAT
+          # approves if it is set, as before the App could approve.
+          if [ -n "${APP_TOKEN:-}" ] && [ "$AUTHOR" = "lindamar-reviewer[bot]" ]; then
+            echo "The Checkmate App opened this pull request and cannot approve it itself."
+            APP_TOKEN=""
+          fi
           if [ -n "${APP_TOKEN:-}" ]; then
             TOKEN="$APP_TOKEN"
             who="the Checkmate GitHub App"
@@ -2763,10 +2771,11 @@ jobs:
             done
           }
           # The App cannot ask GitHub for its own login with an installation
-          # token, so its approvals are found by what only this step writes: a
-          # bot's APPROVED review that opens with "**Approved automatically.**".
+          # token, so its approvals are found by its fixed bot login and by what
+          # only this step writes: an APPROVED review that opens with
+          # "**Approved automatically.**".
           if [ -n "${APP_TOKEN:-}" ]; then
-            withdraw "$APP_TOKEN" '.[] | select(.user.type == "Bot") | select(.state == "APPROVED")
+            withdraw "$APP_TOKEN" '.[] | select(.user.login == "lindamar-reviewer[bot]") | select(.state == "APPROVED")
                                        | select((.body // "") | startswith("**Approved automatically.**")) | .id'
           fi
           # Also with the PAT while it is still set: an approval it gave before
