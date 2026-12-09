@@ -31,6 +31,20 @@ name: Lindamar review
 # read, and the job's exit status is the enforcement. Nothing here produces an
 # approval that stands in for human sign-off.
 #
+# APPROVING AS THE APP
+#
+# The approval this workflow does give ("Approve when nothing blocks") used to
+# need LINDAMAR_APPROVER_PAT, a user's token, because of the test above. That
+# puts a person's name on an approval no person gave, which a SOC 2 auditor
+# reads as that person's review. A tenant can now choose to approve as the App
+# instead (LINDAMAR_TENANT_APP_APPROVER in Checkmate): the job asks Checkmate for
+# an `approver` token, `pull_requests: write` on the caller's repository only,
+# and approves, withdraws and resolves threads with it. Other sources say an
+# App's approval does count when the App can write to the repository, which the
+# App above may not have held. Turn it on for a tenant only after one APPROVE
+# with the approver token, on that tenant's repository, leaves the pull
+# request's reviewDecision APPROVED. If it does not, the tenant keeps the PAT.
+#
 # THE TRUST BOUNDARY, because the reviewer flagged this workflow itself (sec-701)
 #
 # Half of that finding does not apply and half of it does, and the difference is
@@ -153,7 +167,7 @@ on:
         description: "Root of the key that signs each review's findings block. Only the post job reads it, and only through HKDF. Without it nothing is signed, so nothing is carried between rounds and every push is a full review. Any long random string; generate with `openssl rand -hex 32`."
         required: false
       LINDAMAR_APPROVER_PAT:
-        description: "A generic account's fine-grained PAT, used ONLY to approve when nothing blocks and to resolve the reviewer's own threads for findings a later round closed. GitHub accepts an approval from a user identity and from nothing else — not a GitHub App, not GITHUB_TOKEN, not a ruleset bypass; all three were tested. Omit it to leave approving, and resolving those threads, to a person."
+        description: "A generic account's fine-grained PAT, used ONLY to approve when nothing blocks and to resolve the reviewer's own threads for findings a later round closed. When tested, GitHub counted an approval from a user identity and from nothing else — not a GitHub App, not GITHUB_TOKEN, not a ruleset bypass. Not used when the tenant approves as the App (LINDAMAR_TENANT_APP_APPROVER in Checkmate; see APPROVING AS THE APP). Omit it to leave approving, and resolving those threads, to a person."
         required: false
 
 # A push mid-review makes the findings describe a commit that no longer exists,
@@ -2000,7 +2014,8 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-      # Only to fetch the OIDC token exchanged for the reviewer read token.
+      # Only to fetch the OIDC tokens exchanged for the reviewer read token and,
+      # for a tenant that approves as the App, the approver token.
       id-token: write
       # Still NOT statuses: write. The hand-started path's status is written by
       # carry-verdict below, which holds that scope and nothing else.
@@ -2103,6 +2118,56 @@ jobs:
             https://api.github.com/installation/token || echo "000")
           echo "revoke returned HTTP $code"
 
+      # Who approves. A tenant that chose to approve as the App
+      # (LINDAMAR_TENANT_APP_APPROVER in Checkmate) gets an `approver` token:
+      # `pull_requests: write` on this repository and nothing else. The approval,
+      # its withdrawal and the reviewer's thread resolves then carry the App's
+      # name, and LINDAMAR_APPROVER_PAT is not used at all. Every other tenant is
+      # refused with `approver_not_enabled` and keeps the PAT, or no approval.
+      # Any other answer also falls back to the PAT: a tenant that moved to the
+      # App has deleted it, so for that tenant the fallback is "a person
+      # approves", never a person's token. This step never fails the job: a
+      # failure here would fire the withdrawal and fail the gate of a pull
+      # request whose review passed.
+      - name: Get an approver token from Checkmate
+        id: approver
+        if: needs.agent.outputs.skip == '' || needs.agent.outputs.skip == 'carried'
+        continue-on-error: true
+        env:
+          CHECKMATE_URL: ${{ inputs.checkmate-url }}
+        run: |
+          set -uo pipefail
+          url="${CHECKMATE_URL%/}"
+          case "$url" in https://?*) ;; *) echo "no approver token: checkmate-url is not an https URL"; exit 0 ;; esac
+          [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] \
+            || { echo "no approver token: no OIDC token available"; exit 0; }
+          aud="$(jq -rn --arg a "$url" '$a | @uri')"
+          oidc="$(curl -sS -f -m 30 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                    "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" 2>/dev/null | jq -r '.value // empty' 2>/dev/null)" || oidc=""
+          [ -n "$oidc" ] || { echo "no approver token: GitHub did not issue an ID token"; exit 0; }
+          echo "::add-mask::$oidc"
+          resp="$(mktemp)"; chmod 600 "$resp"
+          code="$(curl -sS -m 30 -o "$resp" -w '%{http_code}' -X POST \
+                    -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
+                    -d '{"tokens":["approver"]}' "$url/v1/actions/token" 2>/dev/null)" || code="000"
+          unset oidc
+          if [ "$code" != "200" ]; then
+            reason="$(jq -r '.code // empty' "$resp" 2>/dev/null | grep -E '^[a-z_]{1,40}$' || true)"
+            rm -f "$resp"
+            if [ "$reason" = approver_not_enabled ]; then
+              echo "This tenant does not approve as the App: LINDAMAR_APPROVER_PAT approves, if it is set."
+            else
+              echo "::warning title=No approver token (HTTP $code)::Checkmate did not issue the App's approver token (${reason:-no reason given}). LINDAMAR_APPROVER_PAT approves if it is set; otherwise this pull request needs a human approval."
+            fi
+            exit 0
+          fi
+          atok="$(jq -r '.approver_token // empty' "$resp" 2>/dev/null || true)"
+          rm -f "$resp"
+          [ -n "$atok" ] || { echo "::warning title=No approver token::Checkmate answered 200 without an approver_token."; exit 0; }
+          echo "::add-mask::$atok"
+          echo "token=$atok" >> "$GITHUB_OUTPUT"
+          echo "This tenant approves as the App."
+
       - uses: actions/download-artifact@v4
         if: needs.agent.outputs.ran == 'true'
         with:
@@ -2144,8 +2209,9 @@ jobs:
           LINDAMAR_SCOPE_FROM: ${{ needs.agent.outputs.scope_from }}
           # Resolves the threads of findings this review closed, and nothing
           # else: post-review.sh uses it for resolveReviewThread only. Not
-          # GITHUB_TOKEN, which is reported to need contents: write for it.
-          LINDAMAR_RESOLVE_TOKEN: ${{ secrets.LINDAMAR_APPROVER_PAT }}
+          # GITHUB_TOKEN, which is reported to need contents: write for it. The
+          # App's approver token when the tenant approves as the App.
+          LINDAMAR_RESOLVE_TOKEN: ${{ steps.approver.outputs.token || secrets.LINDAMAR_APPROVER_PAT }}
         run: |
           set -uo pipefail
           bad() { echo "::error title=The agent's review did not validate::$1. Nothing was posted."; exit 1; }
@@ -2621,6 +2687,7 @@ jobs:
         # carries too: it was APPROVED, and the head moved by merges alone.
         if: success() && (needs.agent.outputs.skip == '' || (needs.agent.outputs.skip == 'carried' && needs.agent.outputs.carry_approve == 'true'))
         env:
+          APP_TOKEN: ${{ steps.approver.outputs.token }}
           PAT: ${{ secrets.LINDAMAR_APPROVER_PAT }}
           REPO: ${{ github.repository }}
           PR: ${{ needs.agent.outputs.number }}
@@ -2629,12 +2696,25 @@ jobs:
           AUTHOR: ${{ needs.agent.outputs.author }}
         run: |
           # This token exists to do one thing. The findings are posted by
-          # github-actions[bot]; the PAT only ever submits an APPROVE, so the
-          # blast radius of it leaking is "can approve", not "can say anything".
-          [ -n "${PAT:-}" ] || { echo "No approver configured — leaving the approval to a person."; exit 0; }
-          who="$(curl -sS -H "Authorization: Bearer $PAT" https://api.github.com/user | jq -r '.login // empty')"
-          if [ "$who" = "$AUTHOR" ]; then
-            echo "::warning title=Cannot approve its own pull request::GitHub refuses an approval from the PR's author, and this one was opened by $AUTHOR — the same account that approves. This PR needs a human approval."
+          # github-actions[bot]; the approver only ever submits an APPROVE, so
+          # the blast radius of it leaking is "can approve", not "can say
+          # anything". The App's approver token when the tenant approves as the
+          # App; else the PAT; else nobody.
+          if [ -n "${APP_TOKEN:-}" ]; then
+            TOKEN="$APP_TOKEN"
+            who="the Checkmate GitHub App"
+            why="It is the App's approval, so no person's account is named on a review that no person gave."
+          elif [ -n "${PAT:-}" ]; then
+            TOKEN="$PAT"
+            who="$(curl -sS -H "Authorization: Bearer $PAT" https://api.github.com/user | jq -r '.login // empty')"
+            if [ "$who" = "$AUTHOR" ]; then
+              echo "::warning title=Cannot approve its own pull request::GitHub refuses an approval from the PR's author, and this one was opened by $AUTHOR — the same account that approves. This PR needs a human approval."
+              exit 0
+            fi
+            who="the \`$who\` account"
+            why="It uses a user account because this repository's Checkmate tenant does not approve as the App."
+          else
+            echo "No approver configured — leaving the approval to a person."
             exit 0
           fi
           # printf, not a multi-line literal: inside a `run: |` block a
@@ -2644,14 +2724,14 @@ jobs:
           [ -n "${CARRIED_FROM:-}" ] && first="**Approved automatically.** The review of \`${CARRIED_FROM:0:8}\` found nothing that blocks a merge, and \`${HEAD_SHA:0:8}\` differs from it only by merges from the base branch: this pull request's own diff is unchanged."
           body="$(printf '%s\n\n%s\n\n%s\n' \
             "$first" \
-            "This approval was submitted by automation using the \`$who\` account. **No person read this diff.** It records that the automated review completed and reported no blocking finding — nothing more. The findings themselves, including anything non-blocking, are in the review comment above." \
-            "A GitHub App's approval does not count toward a required review, so a user account is the only identity GitHub accepts here.")"
+            "This approval was submitted by automation using $who. **No person read this diff.** It records that the automated review completed and reported no blocking finding — nothing more. The findings themselves, including anything non-blocking, are in the review comment above." \
+            "$why")"
           code=$(curl -sS -o /tmp/ap.json -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer $PAT" -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
             -d "$(jq -n --arg b "$body" --arg c "$HEAD_SHA" '{event:"APPROVE", body:$b, commit_id:$c}')" \
             "https://api.github.com/repos/$REPO/pulls/$PR/reviews")
           if [ "$code" = "200" ] || [ "$code" = "201" ]; then
-            echo "approved as $who"
+            echo "approved as $(jq -r '.user.login // "?"' /tmp/ap.json 2>/dev/null)"
           else
             echo "::warning title=Could not approve::HTTP $code — $(jq -r '.message // "?"' /tmp/ap.json 2>/dev/null). This PR needs a human approval."
           fi
@@ -2659,6 +2739,7 @@ jobs:
       - name: Withdraw a previous approval when something now blocks
         if: failure() && !cancelled()
         env:
+          APP_TOKEN: ${{ steps.approver.outputs.token }}
           PAT: ${{ secrets.LINDAMAR_APPROVER_PAT }}
           REPO: ${{ github.repository }}
           PR: ${{ needs.agent.outputs.number }}
@@ -2668,20 +2749,44 @@ jobs:
           # reviewer could approve a clean commit, a critical could land in the
           # next one, and the stale approval would still satisfy the requirement.
           # This is the same shape as the stale-review bug in the gate itself.
-          [ -n "${PAT:-}" ] || exit 0
-          who="$(curl -sS -H "Authorization: Bearer $PAT" https://api.github.com/user | jq -r '.login // empty')"
-          [ -n "$who" ] || exit 0
-          ids="$(curl -sS -H "Authorization: Bearer $PAT" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$REPO/pulls/$PR/reviews?per_page=100" \
-            | jq -r --arg w "$who" '.[] | select(.user.login == $w) | select(.state == "APPROVED") | .id')"
-          [ -n "$ids" ] || { echo "no earlier approval to withdraw"; exit 0; }
-          for id in $ids; do
-            curl -sS -o /dev/null -X PUT -H "Authorization: Bearer $PAT" \
-              -H "Accept: application/vnd.github+json" \
-              -d '{"message":"Withdrawn: a later commit introduced a finding that blocks. The earlier approval referred to a commit that is no longer the head."}' \
-              "https://api.github.com/repos/$REPO/pulls/$PR/reviews/$id/dismissals"
-            echo "withdrew approval $id"
-          done
+          withdraw() { # $1 token, $2 jq filter over the reviews, then jq's own arguments
+            ids="$(curl -sS -H "Authorization: Bearer $1" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/pulls/$PR/reviews?per_page=100" \
+              | jq -r "${@:3}" "$2" 2>/dev/null)"
+            [ -n "$ids" ] || { echo "no earlier approval to withdraw"; return 0; }
+            for id in $ids; do
+              curl -sS -o /dev/null -X PUT -H "Authorization: Bearer $1" \
+                -H "Accept: application/vnd.github+json" \
+                -d '{"message":"Withdrawn: a later commit introduced a finding that blocks. The earlier approval referred to a commit that is no longer the head."}' \
+                "https://api.github.com/repos/$REPO/pulls/$PR/reviews/$id/dismissals"
+              echo "withdrew approval $id"
+            done
+          }
+          # The App cannot ask GitHub for its own login with an installation
+          # token, so its approvals are found by what only this step writes: a
+          # bot's APPROVED review that opens with "**Approved automatically.**".
+          if [ -n "${APP_TOKEN:-}" ]; then
+            withdraw "$APP_TOKEN" '.[] | select(.user.type == "Bot") | select(.state == "APPROVED")
+                                       | select((.body // "") | startswith("**Approved automatically.**")) | .id'
+          fi
+          # Also with the PAT while it is still set: an approval it gave before
+          # the tenant moved to the App is still an approval.
+          if [ -n "${PAT:-}" ]; then
+            who="$(curl -sS -H "Authorization: Bearer $PAT" https://api.github.com/user | jq -r '.login // empty')"
+            [ -n "$who" ] && withdraw "$PAT" '.[] | select(.user.login == $w) | select(.state == "APPROVED") | .id' --arg w "$who"
+          fi
+          exit 0
+
+      - name: Revoke the approver token
+        if: always() && steps.approver.outputs.token != ''
+        continue-on-error: true
+        env:
+          TOK: ${{ steps.approver.outputs.token }}
+        run: |
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+            -H "Authorization: Bearer $TOK" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token || echo "000")
+          echo "revoke returned HTTP $code"
 
       - name: Tell Slack what happened
         if: always() && !cancelled() && needs.agent.outputs.skip == ''
