@@ -203,7 +203,7 @@ env:
   # the version whose event stream, error wording, sandbox and sub-agent roles
   # scripts/fixtures/codex was recorded from. scripts/test-cli-pin.sh fails
   # while any install site is unpinned.
-  LINDAMAR_CODEX_CLI_VERSION: "0.170.0"
+  LINDAMAR_CODEX_CLI_VERSION: "0.177.4"
 
 jobs:
   # THE AGENT JOB HOLDS NOTHING THAT CAN WRITE (sec-104).
