@@ -1,0 +1,3 @@
+# Asks both approvers to review every pull request; one approval is enough.
+# Neither can approve a pull request of their own.
+* @galcoca @dennisjuilland-sy
